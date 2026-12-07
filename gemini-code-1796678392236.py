@@ -32,7 +32,9 @@ from PIL import Image, ImageOps
 # CONFIGURATION & CONSTANTS
 # ==============================================================================
 
-DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6LQqXQlk8LRN0h2LgvRa36E3hR4mIgMLjPcm4j0_PYdSg"
+# Server-side fallback key (never exposed to browser DOM or session_state).
+# For public GitHub repos, prefer st.secrets["GEMINI_API_KEY"] instead.
+_FALLBACK_GEMINI_API_KEY = "AQ.Ab8RN6LQqXQlk8LRN0h2LgvRa36E3hR4mIgMLjPcm4j0_PYdSg"
 
 VISION_MODELS: Dict[str, str] = {
     "Gemini 3.5 Flash-Lite (Recommended)": "gemini-3.5-flash-lite",
@@ -202,26 +204,48 @@ def inject_custom_css() -> None:
 
 
 # ==============================================================================
-# SECRETS & API KEY RESOLUTION
+# API KEY SECURITY & REDACTION HELPERS
 # ==============================================================================
 
-def get_default_gemini_api_key() -> str:
+def resolve_gemini_api_key(user_override: str) -> Tuple[str, str]:
     """
-    Resolves GEMINI_API_KEY in priority order:
-      1. Streamlit Cloud Secrets (st.secrets["GEMINI_API_KEY"])
-      2. Environment variable (GEMINI_API_KEY)
-      3. Configured DEFAULT_GEMINI_API_KEY
+    Resolves the active Gemini API key strictly on the server side without
+    ever echoing the secret back to the browser DOM.
+
+    Returns:
+        (api_key, source_label)
     """
+    if user_override and user_override.strip():
+        return user_override.strip(), "Sidebar Override"
+
     try:
         if "GEMINI_API_KEY" in st.secrets:
             secret_val = str(st.secrets["GEMINI_API_KEY"]).strip()
             if secret_val:
-                return secret_val
+                return secret_val, "Streamlit Secrets"
     except Exception:
         pass
 
     env_val = os.environ.get("GEMINI_API_KEY", "").strip()
-    return env_val if env_val else DEFAULT_GEMINI_API_KEY
+    if env_val:
+        return env_val, "Environment Variable"
+
+    return _FALLBACK_GEMINI_API_KEY, "Server Default"
+
+
+def redact_secrets(text: Any, active_key: str = "") -> str:
+    """
+    Scrubs API keys and sensitive tokens from any error string before it is
+    rendered in the UI or written to a PDF report.
+    """
+    msg = str(text)
+    if active_key:
+        msg = msg.replace(active_key, "[REDACTED_API_KEY]")
+    if _FALLBACK_GEMINI_API_KEY:
+        msg = msg.replace(_FALLBACK_GEMINI_API_KEY, "[REDACTED_API_KEY]")
+    msg = re.sub(r"(AQ\.[A-Za-z0-9_\-\.]{16,}|AIza[A-Za-z0-9_\-]{20,})", "[REDACTED_API_KEY]", msg)
+    msg = re.sub(r"([?&]key=)[^&\s]+", r"\1[REDACTED]", msg, flags=re.IGNORECASE)
+    return msg
 
 
 # ==============================================================================
@@ -461,6 +485,7 @@ def parse_vision_json(raw_text: str) -> Dict[str, Any]:
 
 def call_gemini_vision_with_retry(
     client: genai.Client,
+    active_key: str,
     primary_model: str,
     fallback_model: str,
     jpeg_bytes: bytes,
@@ -496,7 +521,7 @@ def call_gemini_vision_with_retry(
             except genai_errors.APIError as exc:
                 last_error = exc
                 status_code = getattr(exc, "code", None)
-                if status_code in (400, 404):
+                if status_code in (400, 401, 403, 404):
                     break
                 sleep_s = BASE_BACKOFF_SECONDS * (2 ** attempt) + random.uniform(0.2, 0.8)
                 time.sleep(sleep_s)
@@ -505,7 +530,8 @@ def call_gemini_vision_with_retry(
                 if attempt < MAX_API_RETRIES - 1:
                     time.sleep(1.0)
 
-    raise RuntimeError(f"Gemini Vision API failed: {last_error}")
+    safe_err = redact_secrets(last_error, active_key)
+    raise RuntimeError(f"Gemini Vision API failed: {safe_err}")
 
 
 # ==============================================================================
@@ -932,13 +958,16 @@ def main() -> None:
     with st.sidebar:
         st.header("Configuration")
 
-        default_key = get_default_gemini_api_key()
-        api_key = st.text_input(
-            "Gemini API Key",
-            value=default_key,
+        # Keep value="" so the server-side key is never sent to the browser DOM
+        user_key_override = st.text_input(
+            "Override Gemini API Key (Optional)",
+            value="",
             type="password",
-            help="Auto-loads from st.secrets['GEMINI_API_KEY'] or the pre-configured key.",
+            placeholder="Using secure server-side key",
+            help="Leave blank to use the configured server-side key or Streamlit Secrets.",
         )
+        api_key, key_source = resolve_gemini_api_key(user_key_override)
+        st.caption(f"API Key Status: **Active** (`{key_source}`)")
 
         selected_model_label = st.selectbox(
             "Vision Model",
@@ -1011,7 +1040,7 @@ def main() -> None:
 
     if st.button("Grade All Papers", type="primary", use_container_width=True):
         if not api_key:
-            st.error("Please enter your Gemini API Key in the sidebar before grading.")
+            st.error("No Gemini API Key is configured.")
             return
         if grading_mode == "Custom Answer Key" and not custom_key_map:
             st.error("Custom Answer Key mode is selected, but no valid answer key was parsed.")
@@ -1032,6 +1061,7 @@ def main() -> None:
             try:
                 raw_json, used_model = call_gemini_vision_with_retry(
                     client=client,
+                    active_key=api_key,
                     primary_model=primary_model,
                     fallback_model=fallback_model,
                     jpeg_bytes=page.jpeg_bytes,
@@ -1052,7 +1082,7 @@ def main() -> None:
                     roll_number="Not Mentioned",
                     class_section="Not Mentioned",
                     subject="Not Mentioned",
-                    error_message=str(exc),
+                    error_message=redact_secrets(exc, api_key),
                 )
 
             graded_results.append(result)
